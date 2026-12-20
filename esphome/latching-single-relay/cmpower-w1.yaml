@@ -1,0 +1,14 @@
+# 客厅插线板。共享配置与固件版本号统一在 .cmpower-common.yaml 维护。
+substitutions:
+  node_name: "living-room-power-strip"
+  node_name_friendly: "客厅插线板"
+  node_project_name: "CMCC.Living-Room-Power-Strip"
+  # 设备 IP。面板据此 ping / OTA；需在路由器给该设备做 DHCP 保留，IP 变了要改这里并重编译。
+  device_address: "192.168.1.125"
+  # 受控插口的负载希望断电来电后自动恢复断电前状态（2026-08-13 下午电网闪断
+  # 曾把 A1 打回 OFF），因此覆盖默认的 ALWAYS_OFF。
+  # 说明见 .cmpower-common.yaml 的"A1 上电恢复策略"。
+  relay_restore_mode: RESTORE_DEFAULT_ON
+
+packages:
+  device: !include .cmpower-common.yaml

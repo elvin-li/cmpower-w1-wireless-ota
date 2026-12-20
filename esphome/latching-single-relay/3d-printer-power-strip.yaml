@@ -1,0 +1,10 @@
+# 3D 打印机插线板。共享配置与固件版本号统一在 .cmpower-common.yaml 维护。
+substitutions:
+  node_name: "3d-printer-strip"
+  node_name_friendly: "3D打印机插线板"
+  node_project_name: "CMCC.3D-Printer-Strip"
+  # 设备 IP。面板据此 ping / OTA；需在路由器给该设备做 DHCP 保留，IP 变了要改这里并重编译。
+  device_address: "192.168.1.48"
+
+packages:
+  device: !include .cmpower-common.yaml

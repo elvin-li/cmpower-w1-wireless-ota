@@ -1,0 +1,20 @@
+# 冰箱洗碗机插线板。共享配置与固件版本号统一在 .cmpower-common.yaml 维护。
+substitutions:
+  node_name: "fridge-dishwasher-strip"
+  node_name_friendly: "冰箱洗碗机插线板"
+  node_project_name: "CMCC.Fridge-Dishwasher-Strip"
+  # 设备 IP。面板据此 ping / OTA；需在路由器给该设备做 DHCP 保留，IP 变了要改这里并重编译。
+  device_address: "192.168.1.215"
+  # 冰箱插头接在插排的常通部分，不经过继电器，
+  # 因此 relay_restore_mode 用默认的 ALWAYS_OFF 即可。
+  #
+  # 铭牌 2200W。洗碗机加热约 10.2A / 2280W：短时允许，满 10 分钟才跳。
+  # ≥2500W 或 ≥12A 仍走芯片瞬时保护（短路/异常负载）。
+  overcurrent_threshold: "12"
+  overpower_threshold: "2500"
+  protection_rated_current: 11
+  protection_rated_power: 2200
+  protection_oc_op_hold_s: 600
+
+packages:
+  device: !include .cmpower-common.yaml

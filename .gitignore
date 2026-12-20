@@ -1,0 +1,8 @@
+*.log
+*.o
+*.elf
+*.map
+__pycache__/
+esphome/**/secrets.yaml
+esphome/**/.esphome/
+stage1/firmware.factory.bin

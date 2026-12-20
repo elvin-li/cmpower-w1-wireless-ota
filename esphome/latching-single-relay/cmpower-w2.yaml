@@ -1,0 +1,10 @@
+# 书房打印机。共享配置与固件版本号统一在 .cmpower-common.yaml 维护。
+substitutions:
+  node_name: "study-printer"
+  node_name_friendly: "书房打印机"
+  node_project_name: "CMCC.Study-Printer"
+  # 设备 IP。面板据此 ping / OTA；需在路由器给该设备做 DHCP 保留，IP 变了要改这里并重编译。
+  device_address: "192.168.1.195"
+
+packages:
+  device: !include .cmpower-common.yaml

@@ -1,0 +1,12 @@
+# 中移插线板（原厂常规双继电器通用模板）。共享配置与固件版本号统一在 .cmpower-common-dual.yaml 维护。
+substitutions:
+  node_name: "cmpower-w1-dual"
+  node_name_friendly: "中移插线板"
+  node_project_name: "CMCC.CMPOWER-W1-DUAL"
+  # 请改成你路由器为该设备分配的局域网 IP
+  device_address: "192.168.1.101"
+  # 默认断电不吸合，按需可改为 RESTORE_DEFAULT_ON
+  relay_restore_mode: ALWAYS_OFF
+
+packages:
+  device: !include .cmpower-common-dual.yaml
