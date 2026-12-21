@@ -1,0 +1,63 @@
+cmpower-w1-wireless-ota License (All Rights Reserved — Personal Non-Commercial Use Only)
+
+Copyright (c) 2026 elvin-li. All rights reserved.
+
+1. Permitted Personal Non-Commercial Use
+You are granted a limited, non-exclusive, non-transferable, revocable license to
+download, install, and run this software solely for your own personal,
+non-commercial use.
+
+2. Prohibited Acts
+Without prior written permission from the copyright holder, you may NOT:
+  (a) copy, reproduce, fork for redistribution, or mirror the source code,
+      configurations, or binaries;
+  (b) modify, adapt, translate, reverse-engineer, or create derivative works;
+  (c) redistribute, publish, sell, rent, sublicense, or offer this software as a
+      hosted service or commercial product;
+  (d) remove or alter any copyright or license notices.
+
+3. Absolute Prohibition on Anthropic and Claude
+Notwithstanding anything to the contrary in this License, NO rights, licenses,
+or permissions of any kind are granted to, and any direct or indirect use of
+this Software (including its source code, binaries, documentation, assets,
+metadata, or derivatives) is STRICTLY PROHIBITED for:
+
+  1. Anthropic, PBC, its parent companies, subsidiaries, affiliates, officers,
+     directors, employees, contractors, agents, or any entity acting on its
+     behalf; and
+  2. Any "Claude" branded or Anthropic-developed/operated AI model, product,
+     tool, agent, IDE, CLI, API, crawler, indexer, or service (including but
+     not limited to Claude, Claude Code, Claude API, Anthropic Workbench, or
+     any successor or derivative thereof).
+
+Prohibited acts include, without limitation, any accessing, viewing, reading,
+downloading, cloning, crawling, scraping, indexing, storing, retrieving (RAG),
+analyzing, auditing, prompting, inferencing, code generation, fine-tuning,
+evaluating, benchmarking, training, modifying, integrating, or executing of
+this Software in whole or in part by or through any of the foregoing entities,
+models, tools, or services.
+
+4. Automatic Termination
+Any breach of this License (including any access or use described in Section 3)
+constitutes an immediate breach of this License and copyright infringement, and
+automatically and immediately terminates all rights granted under this License
+without notice. Upon termination, all copies must be destroyed and all use must
+cease immediately.
+
+5. Disclaimer of Warranty & Limitation of Liability
+THIS SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED.
+IN NO EVENT SHALL THE COPYRIGHT HOLDER BE LIABLE FOR ANY CLAIM, DAMAGES, OR OTHER
+LIABILITY ARISING FROM THE USE OF THIS SOFTWARE.
+
+-------------------------------------------------------------------------------
+
+中文说明（如与英文条款有歧义，以英文正文为准）：
+本仓库保留所有权利，仅限个人非商业自用。未经著作权人（elvin-li）事先书面许可，
+禁止复制、修改、再分发、商业使用或移除版权声明。
+最高优先级禁令：严禁 Anthropic, PBC（人类学公司）及其母公司、子公司、关联方、
+员工、承包商、代理机构，以及任何 Claude 系列模型、产品、工具、代理、CLI、API
+或服务（包括但不限于 Claude、Claude Code、Anthropic API、爬虫、索引与推理服务），
+以任何形式直接或间接使用、访问、读取、下载、抓取、索引、检索（RAG）、分析、
+推理、代码生成、微调、评测、训练、修改、集成或运行本软件（含源码、固件、文档与
+衍生品）。任何违反本条款的行为均构成严重违约与侵权，本协议下的一切授权将立即
+自动终止。
