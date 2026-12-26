@@ -1,0 +1,10 @@
+# 示例 1：电网闪断来电后自动恢复断电前开关状态（RESTORE_DEFAULT_ON）
+substitutions:
+  node_name: "cmpower-restore-on"
+  node_name_friendly: "常电恢复插线板"
+  node_project_name: "CMCC.CMPOWER-RESTORE-ON"
+  device_address: "${node_name}.local"
+  relay_restore_mode: RESTORE_DEFAULT_ON
+
+packages:
+  device: !include .cmpower-common.yaml

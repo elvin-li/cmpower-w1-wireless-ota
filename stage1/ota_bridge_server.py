@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Local CMPOWER W1 -> ESPHome Stage-1 OTA bridge server."""
+"""Local CMPOWER W1 -> ESPHome Stage-1 OTA bridge server (v6.6.1)."""
 
 from __future__ import annotations
 
+import argparse
 import datetime as dt
 import http.server
 import json
@@ -20,9 +21,16 @@ DNS_PORT = 53553
 CTRL_PORT = 14567
 FW_HTTP_PORT = 14568
 STAGE1_HTTP_PORT = 18089
+STAGE1_MAX_FACTORY_BYTES = 512 * 1024
 
 STAGE1_DIR = Path(__file__).resolve().parent
+REPO_ROOT = STAGE1_DIR.parent
+PREBUILT_FIRMWARE_DIR = REPO_ROOT / "firmware"
 ESPHOME_FACTORY = STAGE1_DIR / "firmware.factory.bin"
+PREBUILT_VARIANTS = {
+    "dual": PREBUILT_FIRMWARE_DIR / "cmpower-w1-dual-v6.6.1.factory.bin",
+    "latching": PREBUILT_FIRMWARE_DIR / "cmpower-w1-latching-v6.6.1.factory.bin",
+}
 LOG_PATH = STAGE1_DIR / "ota_bridge.log"
 
 _log_lock = threading.Lock()
@@ -43,16 +51,52 @@ def crc32_hex(data: bytes) -> str:
     return f"{zlib.crc32(data) & 0xFFFFFFFF:08x}"
 
 
-def load_assets() -> dict[str, tuple[bytes, str]]:
+def resolve_factory_firmware_path(firmware_arg: str | None = None, variant_arg: str | None = None) -> Path:
+    if firmware_arg:
+        p = Path(firmware_arg).expanduser().resolve()
+        if not p.is_file():
+            raise FileNotFoundError(f"Specified --firmware file does not exist: {p}")
+        return p
+    if variant_arg:
+        p = PREBUILT_VARIANTS[variant_arg]
+        if not p.is_file():
+            raise FileNotFoundError(f"Prebuilt {variant_arg!r} firmware not found at {p}")
+        return p
+    if ESPHOME_FACTORY.is_file():
+        return ESPHOME_FACTORY
+    fallback = PREBUILT_VARIANTS["dual"]
+    if fallback.is_file():
+        return fallback
+    raise FileNotFoundError(f"Neither {ESPHOME_FACTORY} nor prebuilt {fallback} exists")
+
+
+def validate_esphome_factory_image(data: bytes, src_path: Path) -> None:
+    if len(data) < 4096:
+        raise ValueError(f"Factory image too small ({len(data)} B): {src_path}")
+    if len(data) >= STAGE1_MAX_FACTORY_BYTES:
+        raise ValueError(
+            f"Factory image {src_path} is {len(data)} B (>= {STAGE1_MAX_FACTORY_BYTES} B Stage-1 512 KiB limit)"
+        )
+    if data[0] != 0xE9:
+        raise ValueError(
+            f"Factory image {src_path} missing ESP8266 0xE9 magic header (got 0x{data[0]:02x})"
+        )
+
+
+def load_assets(factory_path: Path | None = None) -> dict[str, tuple[bytes, str]]:
+    target_factory = factory_path or resolve_factory_firmware_path()
+    factory_bytes = target_factory.read_bytes()
+    validate_esphome_factory_image(factory_bytes, target_factory)
+    log(f"Selected ESPHome factory target: {target_factory}")
     assets: dict[str, tuple[bytes, str]] = {}
     for name, path in [
         ("user1.bin", STAGE1_DIR / "stage1_user1.bin"),
         ("user2.bin", STAGE1_DIR / "stage1_user2.bin"),
         ("stage1_user1.bin", STAGE1_DIR / "stage1_user1.bin"),
         ("stage1_user2.bin", STAGE1_DIR / "stage1_user2.bin"),
-        ("esphome_factory.bin", ESPHOME_FACTORY),
+        ("esphome_factory.bin", target_factory),
     ]:
-        data = path.read_bytes()
+        data = factory_bytes if name == "esphome_factory.bin" else path.read_bytes()
         assets[name] = (data, crc32_hex(data))
         log(f"Loaded {name}: {len(data)} bytes, crc32={assets[name][1]}")
     return assets
@@ -280,10 +324,36 @@ def run_http(port: int) -> None:
         srv.server_close()
 
 
-def main() -> int:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(description="CMPOWER W1 -> ESPHome v6.6.1 Stage-1 wireless OTA bridge server.")
+    p.add_argument(
+        "--variant",
+        choices=("dual", "latching"),
+        default=None,
+        help="Select prebuilt zero-credential v6.6.1 firmware: 'dual' (stock dual-relay, default) or 'latching' (modified magnetic-latching single-relay)",
+    )
+    p.add_argument(
+        "--firmware",
+        default=None,
+        help="Explicit path to ESPHome firmware.factory.bin (< 512 KiB). Overrides stage1/firmware.factory.bin and --variant.",
+    )
+    p.add_argument(
+        "--check-only",
+        action="store_true",
+        help="Validate stage1 and target ESPHome factory image integrity & CRC32 without binding ports.",
+    )
+    return p.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
     global ASSETS
+    args = parse_args(argv)
     LOG_PATH.write_text("", encoding="utf-8")
-    ASSETS = load_assets()
+    factory_path = resolve_factory_firmware_path(args.firmware, args.variant)
+    ASSETS = load_assets(factory_path)
+    if args.check_only:
+        log("Check-only validation passed.")
+        return 0
 
     def _sig(_s, _f):
         _stop_event.set()

@@ -27,6 +27,16 @@ float SY7T609_UART::parse_raw_(uint32_t raw) {
   return static_cast<float>(raw);
 }
 
+float SY7T609_UART::sanitize_active_power_(float watts) const {
+  if (!std::isfinite(watts))
+    return watts;
+  // SY7T609 空载待机时模拟前端零点热漂会产生 ±20~40 mW 伪值（如 0xFFFFEC = -0.02 W）。
+  // 将 [-0.50 W, +power_deadband) 零点噪声带钳位为 0.0f，同时保留 <-0.50 W 的真实反向功率。
+  if (watts >= STANDBY_REVERSE_NOISE_FLOOR_W && watts < this->power_deadband_)
+    return 0.0f;
+  return watts;
+}
+
 // ============================================================================
 // 测量值注册表（表驱动核心）
 // 想新增一种读取数据：在此表加一行 + 在 .h 增加成员/ setter + 在 sensor.py 注册即可。
@@ -121,6 +131,11 @@ void SY7T609_UART::update() {
              static_cast<unsigned>(this->action_count_));
     return;
   }
+  // 冷上电若 ESP8266 早于 SY7T609 POR 就绪，最多补写 2 次原生保护阈值寄存器
+  if (!this->alarms_configured_ && this->alarm_cfg_retries_ < MAX_ALARM_CFG_RETRIES) {
+    this->alarm_cfg_retries_++;
+    this->configureAlarms_();
+  }
   if (this->seek_next_active_(0, millis())) {
     this->start_current_read_();
   }
@@ -129,9 +144,10 @@ void SY7T609_UART::update() {
 void SY7T609_UART::dump_config() {
   ESP_LOGCONFIG(TAG, "SY7T609:");
   ESP_LOGCONFIG(TAG, "  Update interval: %u ms", static_cast<unsigned>(this->get_update_interval()));
-  ESP_LOGCONFIG(TAG, "  Alarm thresholds: %.0f-%.0f V, %.1f A, %.0f W, %.0f C, hold=%u",
+  ESP_LOGCONFIG(TAG, "  Alarm thresholds: %.0f-%.0f V, %.1f A, %.0f W, %.0f C, hold=%u, deadband=%.3f W",
                 this->alarm_vmin_, this->alarm_vmax_, this->alarm_imax_, this->alarm_pmax_,
-                this->alarm_tmax_, static_cast<unsigned>(this->alarm_hold_count_));
+                this->alarm_tmax_, static_cast<unsigned>(this->alarm_hold_count_),
+                this->power_deadband_);
   LOG_SENSOR("  ", "Voltage", this->voltage_sensor_);
   LOG_SENSOR("  ", "Current", this->current_sensor_);
   LOG_SENSOR("  ", "Power", this->power_sensor_);
@@ -196,9 +212,14 @@ void SY7T609_UART::invalidate_cached_read_(uint16_t addr) {
 void SY7T609_UART::publish_current_(uint32_t raw) {
   const Measurement m = get_measurements_(this->read_index_);
   sensor::Sensor *target = this->*(m.sensor_ptr);
-  this->last_read_ms_[this->read_index_] = millis();
+  const uint32_t stamp = millis();
+  this->last_read_ms_[this->read_index_] = (stamp == 0) ? 1UL : stamp;
   if (target != nullptr) {
-    target->publish_state(m.parse(raw));
+    float val = m.parse(raw);
+    if (m.addr == ADDR_POWER) {
+      val = this->sanitize_active_power_(val);
+    }
+    target->publish_state(val);
   }
 }
 
@@ -404,6 +425,11 @@ void SY7T609_UART::reset_energy_() {
   ESP_LOGI(TAG, "reset energy counters");
   this->uartSendWriteCmd(ADDR_COMMAND, CMD_REG_CLEAR_ENGERGY_COUNTERS);
   delay(SSI_WRITE_SETTLE_MS);
+  uint32_t ep_rb = 0;
+  if (this->readRegisterBlocking_(ADDR_EPPCNT, ep_rb, 35) && ep_rb > 10u) {
+    this->uartSendWriteCmd(ADDR_COMMAND, CMD_REG_CLEAR_ENGERGY_COUNTERS);
+    delay(SSI_WRITE_SETTLE_MS);
+  }
   // 电量寄存器被清零，强制下一轮立刻重新读取，不受降频周期影响。
   this->invalidate_cached_read_(ADDR_EPPCNT);
 }
@@ -538,10 +564,26 @@ void SY7T609_UART::configureAlarms_() {
     this->uartSendWriteCmd(entry.addr, entry.value);
     delay(SSI_WRITE_SETTLE_MS);
   }
+  const uint32_t expected_vmax = scaled(this->alarm_vmax_);
+  uint32_t sticky_rb = 0;
+  uint32_t vmax_rb = 0;
+  // Verify BOTH early threshold register (ADDR_VMAX_TH, entry[1]) and tail register (ADDR_ALARM_STICKY, entry[9])
+  // so a mid-POR partial wakeup cannot leave VMIN/VMAX thresholds at 0 while marking alarms_configured_ = true.
+  const bool vmax_ok = (expected_vmax == 0u) ||
+                       (this->readRegisterBlocking_(ADDR_VMAX_TH, vmax_rb, 35) && vmax_rb == expected_vmax);
+  const bool sticky_read = this->readRegisterBlocking_(ADDR_ALARM_STICKY, sticky_rb, 35);
+  const bool tail_ok = sticky_read &&
+                       (((sticky_rb & ALARM_PROTECTION_MASK) == ALARM_PROTECTION_MASK) || (expected_vmax > 0u && vmax_ok));
+  if (vmax_ok && tail_ok) {
+    this->alarms_configured_ = true;
+    ESP_LOGI(TAG, "native alarms configured & verified: %.0f-%.0fV, %.1fA, %.0fW, %.0fC, hold=%u",
+             this->alarm_vmin_, this->alarm_vmax_, this->alarm_imax_, this->alarm_pmax_,
+             this->alarm_tmax_, static_cast<unsigned>(hold));
+  } else {
+    this->alarms_configured_ = false;
+    ESP_LOGW(TAG, "native alarms write unacknowledged (POR race?); scheduled retry");
+  }
   this->reset_rx_();
-  ESP_LOGI(TAG, "native alarms configured: %.0f-%.0fV, %.1fA, %.0fW, %.0fC, hold=%u",
-           this->alarm_vmin_, this->alarm_vmax_, this->alarm_imax_, this->alarm_pmax_,
-           this->alarm_tmax_, static_cast<unsigned>(hold));
 }
 
 void SY7T609_UART::reset_alarms_() {

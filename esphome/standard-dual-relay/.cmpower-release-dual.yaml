@@ -1,0 +1,17 @@
+# 零凭据预编译公开发布模板（原厂双继电器版 v6.6.1）
+# 无需 secrets.yaml；首次启动开放 cmpower-w1-dual-<MAC6> 热点，在 http://192.168.4.1/ 配网后自动固化到 Flash。
+substitutions:
+  node_name: "cmpower-w1-dual"
+  node_name_friendly: "中移插线板"
+  node_name_add_mac_suffix: "true"
+  node_project_name: "CMCC.CMPOWER-W1-DUAL"
+  relay_restore_mode: ALWAYS_OFF
+
+packages:
+  hw: !include .cmpower-dual-hw.yaml
+
+wifi:
+  id: id_wifi
+  reboot_timeout: 0s
+  ap:
+    ap_timeout: 60s

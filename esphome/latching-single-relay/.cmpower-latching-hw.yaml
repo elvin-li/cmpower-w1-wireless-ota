@@ -1,0 +1,47 @@
+# =========================================================================================
+# CMCC CMPOWER W1 — 磁保持单继电器改装版硬件驱动层 (.cmpower-latching-hw.yaml, v6.6.1)
+#
+# 适用于改装了磁保持单继电器的插排（70ms 串行双线圈置位/复位脉冲 + GPIO15 10ms 锁存脉冲，稳态零线圈功耗）。
+# 未改装的原厂插排请使用 standard-dual-relay 目录！
+# =========================================================================================
+packages:
+  core: !include ../common/.cmpower-core.yaml
+
+esphome:
+  on_boot:
+    # 在 TemplateSwitch::setup() (798.0f) 之前先将置位/复位双线圈置于断电松弛态，
+    # 避免在 priority 0 截断 RESTORE_DEFAULT_ON 节点正在执行的 70ms 异步磁保持合闸脉冲。
+    - priority: 799
+      then:
+        - if:
+            condition:
+              lambda: return !id(id_script_relay_drive).is_running();
+            then:
+              - output.turn_off: id_pin_relay_reset
+              - output.turn_off: id_pin_relay_set
+
+script:
+  # ---- 磁保持继电器驱动（mode: queued 严格串行 70ms 脉冲 + GPIO15 锁存脉冲）----
+  - id: id_script_relay_drive
+    mode: queued
+    max_runs: 4
+    parameters:
+      target_on: bool
+    then:
+      - button.press: id_trigger_relay_latch
+      - if:
+          condition:
+            lambda: return target_on;
+          then:
+            - output.turn_on: id_pin_relay_reset
+          else:
+            - output.turn_on: id_pin_relay_set
+      - delay: 70ms
+      - button.press: id_trigger_relay_latch
+      - if:
+          condition:
+            lambda: return target_on;
+          then:
+            - output.turn_off: id_pin_relay_reset
+          else:
+            - output.turn_off: id_pin_relay_set

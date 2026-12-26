@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <cmath>
 #include <cstddef>
 
 #include "esphome/core/automation.h"
@@ -49,6 +50,8 @@ class SY7T609_UART : public PollingComponent, public uart::UARTDevice {
   // 动作回调队列深度。动作只由用户按键触发，6 个足够；
   // 使用定长数组而非 std::vector，避免 ESP8266 上的堆碎片。
   static constexpr std::size_t ACTION_QUEUE_SIZE = 6;
+  static constexpr float STANDBY_REVERSE_NOISE_FLOOR_W = -0.50f;
+  static constexpr uint8_t MAX_ALARM_CFG_RETRIES = 2;
 
   // ---------------- 传感器 setter（保持原有 YAML 调用兼容）----------------
   void set_power_factor_sensor(sensor::Sensor *s) { power_factor_sensor_ = s; }
@@ -68,6 +71,12 @@ class SY7T609_UART : public PollingComponent, public uart::UARTDevice {
     alarm_tmax_ = tmax;
   }
   void set_alarm_hold_count(uint8_t count) { alarm_hold_count_ = count; }
+  void set_power_deadband(float deadband_w) {
+    power_deadband_ = (std::isfinite(deadband_w) && deadband_w >= 0.0f) ? deadband_w : 0.0f;
+  }
+
+  float power_deadband() const { return power_deadband_; }
+  bool are_alarms_configured() const { return alarms_configured_; }
 
   void setup() override;
   void loop() override;
@@ -86,6 +95,7 @@ class SY7T609_UART : public PollingComponent, public uart::UARTDevice {
   void advance_read_();                                   // 推进到下一项或结束
   void publish_current_(uint32_t raw);                    // 发布当前表项的解析结果
   void invalidate_cached_read_(uint16_t addr);            // 让某个寄存器下一轮立即重读
+  float sanitize_active_power_(float watts) const;        // 滤除空载零点漂移负功率（保留真实反向功率）
 
   // ---------------- 帧接收 ----------------
   void drain_rx_();          // 清空 MCU 接收缓冲
@@ -157,6 +167,8 @@ class SY7T609_UART : public PollingComponent, public uart::UARTDevice {
   std::size_t rx_len_{0};
   uint8_t error_count_{0};
   bool warning_active_{false};
+  bool alarms_configured_{false};
+  uint8_t alarm_cfg_retries_{0};
 
   // 校准动作待处理参数（在 Action::play 中写入，延迟到回调队列执行）
   float pending_cal_voltage_{0.0f};   // 实际电压 (V)
@@ -180,6 +192,7 @@ class SY7T609_UART : public PollingComponent, public uart::UARTDevice {
   float alarm_imax_{10.0f};
   float alarm_pmax_{2200.0f};
   float alarm_tmax_{85.0f};
+  float power_deadband_{0.05f};
   uint8_t alarm_hold_count_{4};
 
  private:
@@ -193,7 +206,7 @@ class SY7T609_UART : public PollingComponent, public uart::UARTDevice {
 template<typename... Ts> class ResetEnergyAction : public Action<Ts...> {
  public:
   ResetEnergyAction(SY7T609_UART *parent) : parent_(parent) {}
-  void play(const Ts &...x) override { this->parent_->addActionCallBack(&SY7T609_UART::reset_energy_); }
+  void play(const Ts &...) override { this->parent_->addActionCallBack(&SY7T609_UART::reset_energy_); }
  protected:
   SY7T609_UART *parent_;
 };
@@ -201,7 +214,7 @@ template<typename... Ts> class ResetEnergyAction : public Action<Ts...> {
 template<typename... Ts> class ResetCalibrationAction : public Action<Ts...> {
  public:
   ResetCalibrationAction(SY7T609_UART *parent) : parent_(parent) {}
-  void play(const Ts &...x) override { this->parent_->addActionCallBack(&SY7T609_UART::reset_calibration_); }
+  void play(const Ts &...) override { this->parent_->addActionCallBack(&SY7T609_UART::reset_calibration_); }
  protected:
   SY7T609_UART *parent_;
 };
@@ -253,7 +266,7 @@ template<typename... Ts> class CalibrateGenericAction : public Action<Ts...> {
 template<typename... Ts> class SaveCalibrationAction : public Action<Ts...> {
  public:
   SaveCalibrationAction(SY7T609_UART *parent) : parent_(parent) {}
-  void play(const Ts &...x) override { this->parent_->addActionCallBack(&SY7T609_UART::save_calibration_); }
+  void play(const Ts &...) override { this->parent_->addActionCallBack(&SY7T609_UART::save_calibration_); }
  protected:
   SY7T609_UART *parent_;
 };
@@ -261,7 +274,7 @@ template<typename... Ts> class SaveCalibrationAction : public Action<Ts...> {
 template<typename... Ts> class ResetAlarmsAction : public Action<Ts...> {
  public:
   ResetAlarmsAction(SY7T609_UART *parent) : parent_(parent) {}
-  void play(const Ts &...x) override { this->parent_->addActionCallBack(&SY7T609_UART::reset_alarms_); }
+  void play(const Ts &...) override { this->parent_->addActionCallBack(&SY7T609_UART::reset_alarms_); }
  protected:
   SY7T609_UART *parent_;
 };

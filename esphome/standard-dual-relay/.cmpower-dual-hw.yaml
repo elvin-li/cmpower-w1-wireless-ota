@@ -1,0 +1,43 @@
+# =========================================================================================
+# CMCC CMPOWER W1 — 原厂常规双继电器硬件驱动层 (.cmpower-dual-hw.yaml, v6.6.1)
+#
+# 适用于未拆机改装的原厂双 5A 继电器 + D 触发器锁存硬件：
+# 严禁施加单线圈磁保持脉冲；必须保持 GPIO0 主 + GPIO12 从电平一致并敲击 GPIO15 10ms 锁存时钟。
+# =========================================================================================
+packages:
+  core: !include ../common/.cmpower-core.yaml
+
+esphome:
+  on_boot:
+    # 紧随 TemplateSwitch::setup() (798.0f) 在 priority 797 确定性同步外部 D 锁存器状态
+    - priority: 797
+      then:
+        - if:
+            condition:
+              switch.is_on: id_power_key_logic
+            then:
+              - output.turn_on: id_pin_relay_reset
+              - output.turn_on: id_pin_relay_set
+            else:
+              - output.turn_off: id_pin_relay_reset
+              - output.turn_off: id_pin_relay_set
+        - button.press: id_trigger_relay_latch
+
+script:
+  # ---- 原厂双继电器驱动（GPIO0 主 + GPIO12 从 + GPIO15 10ms 锁存时钟）----
+  - id: id_script_relay_drive
+    mode: queued
+    max_runs: 4
+    parameters:
+      target_on: bool
+    then:
+      - if:
+          condition:
+            lambda: return target_on;
+          then:
+            - output.turn_on: id_pin_relay_reset
+            - output.turn_on: id_pin_relay_set
+          else:
+            - output.turn_off: id_pin_relay_reset
+            - output.turn_off: id_pin_relay_set
+      - button.press: id_trigger_relay_latch

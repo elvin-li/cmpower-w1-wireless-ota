@@ -1,0 +1,15 @@
+# 示例 2：洗碗机/洗衣机等短时加热高功率负载（11A/2200W 满 10 分钟延时跳闸 + 12A/2500W 瞬时短路保护）
+substitutions:
+  node_name: "cmpower-high-power"
+  node_name_friendly: "大功率家电插线板"
+  node_project_name: "CMCC.CMPOWER-HIGH-POWER"
+  device_address: "${node_name}.local"
+  relay_restore_mode: ALWAYS_OFF
+  overcurrent_threshold: "12"
+  overpower_threshold: "2500"
+  protection_rated_current: 11
+  protection_rated_power: 2200
+  protection_oc_op_hold_s: 600
+
+packages:
+  device: !include .cmpower-common.yaml

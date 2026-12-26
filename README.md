@@ -1,8 +1,25 @@
-# 中移动 / 铁通 CMPOWER W1 智能排插免拆机无线 OTA 刷入 ESPHome + 深度调优固件
+# 中移动 / 铁通 CMPOWER W1 智能排插免拆机无线 OTA 刷入 ESPHome + 深度调优固件（`v6.6.1`）
 
-本项目提供：
-1. **`stage1/`**：中移动 / 铁通 CMPOWER W1（ESP8266 4MB DIO、`boot_v1.7`）**零拆机、零焊接**无线 OTA 刷入 ESPHome 的完整两段式中转固件源码、编译脚本与本地模拟服务端；
-2. **`esphome/`**：多款铁通 / 中移排插 ESPHome 配置（已剥离所有 Wi-Fi / AP 凭据，保留 `secrets.yaml.example`），**历经多轮深度调优并重写了 `sy7t609` UART 串口驱动与堆内存保护，碎片率低，长期运行稳定不掉线**。
+本项目提供**开箱即刷的零凭据预编译固件**与完整源码，无需三角螺丝刀拆机、无需焊接任何焊盘，约 30 秒即可将中移动 / 铁通 **`CMPOWER W1`**（ESP8266 4MB DIO + `SY7T609` 计量芯片）无线刷入 **ESPHome `2026.12.2`（`v6.6.1`）**：
+
+1. **`firmware/`（开箱即刷预编译零凭据固件 `v6.6.1`）**：**无需安装 ESPHome 编译环境**，`stage1/ota_bridge_server.py` 默认直接加载未改装原厂双继电器版预编译包（也支持 `--variant latching` 切换磁保持改装版）；刷完首次启动自动开放 `cmpower-w1-dual-<MAC末6位>` 热点，访问 `http://192.168.4.1/` 选择自家 2.4GHz Wi-Fi 后永久固化到 Flash（且后续 OTA 升级自动沿用，无需重配）。
+2. **`stage1/`**：原厂 `boot_v1.7` 双槽位零拆机无线切换至 ESPHome `eboot` 的两段式中转固件源码、编译脚本与本地模拟服务端（内置 `0xE9` 镜像头与 `< 512 KiB` 容量防呆校验）。
+3. **`esphome/`**：三层零重复 `v6.6.1` 深度调优 ESPHome 源码与 `sy7t609` / `ondemand_mdns` 本地组件（全面执行 **“零日志写闪存 + 仅配置变更落盘”** 策略、`uint64_t[9]` 精确整数 Wh 累加、`M15` 硬件故障 `0ms` 拒合闸联锁、首尾双重寄存器回读校验，静态 RAM 占用仅 **`45.3%`**、剩余 **`~43.8 KiB`** 连续堆空间，长期挂机零掉线）。
+
+---
+
+## 预编译零凭据固件清单（`v6.6.1` · ESPHome `2026.12.2`）
+
+> 仓库 `firmware/` 目录与 GitHub **Releases（`v6.6.1`）** 均已内置以下零凭据二进制（全部通过 UTF-8 / UTF-16LE 双编码凭据与私有 IP 零泄漏扫描，对照 `firmware/SHA256SUMS.txt` 校验）：
+
+| 文件 | 适用硬件 | 大小 | SHA-256 | 用途 |
+| --- | --- | --- | --- | --- |
+| `cmpower-w1-dual-v6.6.1.factory.bin` | **原厂未改装（双 5A 继电器）** | `421,040 B` | `8d790755f882933826bbace617acc399224213b1f163707fd7d8d42b367262b2` | **`stage1` 免拆无线首刷默认加载** / 拆机 `0x0` 线刷 |
+| `cmpower-w1-dual-v6.6.1.ota.bin` | **原厂未改装（双 5A 继电器）** | `421,040 B` | `8d790755f882933826bbace617acc399224213b1f163707fd7d8d42b367262b2` | 已刷 ESPHome 后的日常无线 OTA 升级 |
+| `cmpower-w1-latching-v6.6.1.factory.bin` | **改装磁保持单继电器版** | `421,280 B` | `1cd30d8716a1c61459a16f1242ad9cf7e2e42f8940d8c65ac349bb74887e90f2` | `stage1` 免拆无线首刷（传 `--variant latching`） |
+| `cmpower-w1-latching-v6.6.1.ota.bin` | **改装磁保持单继电器版** | `421,280 B` | `1cd30d8716a1c61459a16f1242ad9cf7e2e42f8940d8c65ac349bb74887e90f2` | 改装版已刷 ESPHome 后的日常无线 OTA 升级 |
+
+> ⚠️ **硬件选型注意**：凡是**没有自己拆机换过继电器**的原厂排插，100% 都是**原厂双继电器版（`dual`）**，直接运行默认命令即可，**切勿误刷 `latching` 磁保持脉冲版**！
 
 ---
 
@@ -19,7 +36,7 @@ CMPOWER W1 原厂云端已停服。设备配网连上路由器后，会解析 `p
 2. **两段式中转流程（`stage1/stage1.c`）**：
    - 原厂 OTA 将 `stage1_user1.bin` 写入 `user1` 并重启进入 `stage1_user1`；
    - `stage1_user1` 联网后从本地 `:18089` 拉取 `stage1_user2.bin` 写入 `user2`（`0x081000`），在 `tcp_recv_cb` 收满 `Content-Length` 字节后校验 CRC32，再通过 200ms `os_timer` 调用 `system_upgrade_flag_set(UPGRADE_FLAG_FINISH); system_upgrade_reboot();` 切槽进入 `user2`（避免在 `espconn_discon_cb` 回调内直接调用导致不重启）；
-   - `stage1_user2` 在 `user2` 运行，从 `:18089` 拉取目标 `firmware.factory.bin`（须 `< 512KB`）写入暂存区 `0x100000`，校验 CRC32 后逐扇区覆盖 `0x000000` 起始的 `eboot` + ESPHome 主程序，校验通过后 `system_restart()` 直接进入 ESPHome；
+   - `stage1_user2` 在 `user2` 运行，从 `:18089` 拉取目标 `esphome_factory.bin`（须 `< 512KB`，`v6.6.1` 仅 `421KB`）写入暂存区 `0x100000`，校验 CRC32 后逐扇区覆盖 `0x000000` 起始的 `eboot` + ESPHome 主程序，校验通过后 `system_restart()` 直接进入 ESPHome；
    - `stage1` 内置 80 端口轻量救援 HTTP 服务（`GET /` 查看 `slot` / `boot_ver` / `rx` / `crc`，支持 `/retry`、`/boot2`、`/reboot`）。
 
 ---
@@ -42,33 +59,50 @@ CMPOWER W1 原厂云端已停服。设备配网连上路由器后，会解析 `p
 
 ---
 
-## 三、操作步骤
+## 三、保姆级免拆无线刷机步骤（无需安装 ESPHome）
 
-1. **原厂配网联网（EspTouch）**：长按排插物理按键直到指示灯进入快闪配网模式，使用手机 **EspTouch** App 将排插接入 2.4GHz Wi-Fi（原厂 App 已停服，直接用通用 EspTouch 即可连网），随后在路由器后台记下它分配到的局域网 IP `<PLUG_IP>`；
-2. 编译你的 ESPHome 目标固件（确保开启 `firmware.factory.bin` 且大小 `< 512KB`），放到 `stage1/firmware.factory.bin`；
-3. 根据你的电脑 IP 编译中转固件（或使用仓库内默认指向 `192.168.1.100` 的预编译件）：
+1. **原厂配网联网（EspTouch）**：长按排插物理按键 5 秒直到指示灯进入橙色快闪配网模式，手机连上自家 **2.4GHz Wi-Fi**，打开通用 **EspTouch** App 下发配网，随后在路由器后台记下排插分到的局域网 IP `<PLUG_IP>`。
+2. **准备中转固件 IP**：
+   - 若运行脚本的电脑局域网 IP 恰好为 `192.168.1.100`，可直接使用仓库现成的 `stage1/stage1_user1.bin` 与 `stage1_user2.bin`；
+   - 若电脑是其他 IP（例如 `192.168.1.50`），在 `stage1/` 下重新生成中转固件：
+     ```bash
+     cd stage1
+     SERVER_IP="192 168 1 50" ./build.sh
+     ```
+3. **一键启动本地刷机服务端（默认自动加载 `firmware/cmpower-w1-dual-v6.6.1.factory.bin`）**：
    ```bash
-   cd stage1
-   SERVER_IP="192 168 1 100" ./build.sh
-   ```
-4. 启动服务端：
-   ```bash
+   # 原厂未改装排插（默认 dual 双继电器版）：
    python3 stage1/ota_bridge_server.py
+
+   # 如已自行改装为磁保持单继电器，改传：
+   # python3 stage1/ota_bridge_server.py --variant latching
    ```
-5. 配置好路由器转发规则后给插排断电重插一次，等待约 20–30 秒即可看到 `user1.bin -> stage1_user2.bin -> esphome_factory.bin` 依次完成并上线 ESPHome（80 / 6053 / 8266 端口就绪），最后清理路由器临时规则。
+   （如自行用 `esphome/` 编译了带 Wi-Fi 密码的 `firmware.factory.bin`，放入 `stage1/firmware.factory.bin` 或传 `--firmware <路径>` 即可自动优先采用。）
+4. **断电重插自动完成三段式升级**：配置好第二节路由器转发规则后，将排插断电重插一次，观察终端依次输出 `user1.bin -> stage1_user2.bin -> esphome_factory.bin` 发送完成（全程约 20–30 秒），最后清理路由器临时转发规则。
+5. **首次通电手机配网固化 Wi-Fi（使用预编译零凭据包时）**：
+   - 刷完重启约 5–10 秒后，手机连接排插开放的无密码热点 **`cmpower-w1-dual-<MAC末6位>`**；
+   - 自动弹出配网页（或关闭移动数据访问 **`http://192.168.4.1/`**），选择自家 **2.4GHz Wi-Fi** 输入密码保存，凭据即刻固化写入 Flash（固定槽位 `88491487UL`，后续无线 OTA 升级固件自动沿用）；
+   - 连上路由器后的前 **180 秒**自动开启 `ondemand_mdns` 供 Home Assistant / [UniHome](https://github.com/elvin-li/unihome) 自动发现（也可随时填排插 IP 直连 `6053` 端口接入）；长按排插物理按键 **10 秒以上**可一键恢复出厂设置并清除已存 Wi-Fi。
 
 ---
 
-## 四、附带 ESPHome 调优固件说明（`esphome/`）
+## 四、`v6.6.1` 深度调优固件架构亮点（`esphome/`）
 
-仓库内整理了多台铁通 / 中移排插的实际生产配置，**所有版本均已剥离个人 Wi-Fi / AP 凭据**（使用前在对应目录复制 `secrets.yaml.example` 为 `secrets.yaml` 并填入自己的凭据即可）：
+如需自行定制静态 IP、节点名或默认过载阈值，在对应目录将 `secrets.yaml.example` 复制为 `secrets.yaml` 即可编译。`v6.6.1`（基于 **ESPHome `2026.12.2`**）相对早期版本的核心升级：
 
-- **多轮深度调优，堆碎片率低、长期稳定不掉线**：
-  - 重写了 `components/sy7t609/` UART 计量采集状态机（容错多余/残缺字节、单寄存器超时跳过，避免轮询卡死或内存抖动）；
-  - 关闭串口日志（释放 UART0 给 SY7T609）、启用 `ondemand_mdns` 按需广播、移除非必要堆分配并加入堆碎片守护，实测可长期稳定运行不掉线；
-- **按硬件版本拆分为两个独立目录**（默认已关闭 `P12.指示灯节能模式`，首次刷入后指示灯正常亮起，方便直观判断状态；需要熄灯可在 HA 里手动开启 P12）：
-  - `esphome/standard-dual-relay/`：**常规双继电器版**（原厂双 5A 非磁保持继电器，`GPIO0` 主控 + `GPIO12` 分控电平保持 + `GPIO15` 10ms 锁存脉冲，含 `.cmpower-common-dual.yaml` 与 `cmpower-w1-dual.yaml`）；
-  - `esphome/latching-single-relay/`：**磁保持单继电器改装版**（`queued` 脚本串行脉冲置位/复位，70ms 脉冲后断电零功耗，含 `.cmpower-common.yaml` 及 `cmpower-w1.yaml`、`cmpower-w2.yaml` 等多台生产配置）。
+- **严格“零日志写闪存 + 仅配置变更落盘”策略（Flash 寿命极致保护）**：
+  - `logger: level: NONE` + `baud_rate: 0`（既释放 `UART0` 给 `SY7T609` 计量芯片，又彻底消除日志字符串与 Flash 开销），`safe_mode: storage: rtc` 将安全模式启动计数迁入 RTC SRAM；
+  - 实时电量与跨日/跨月/跨年标记全量驻留零磨损 `ESP_RTC_USER_MEM`（`id_kwh_rtc` / `id_mark_rtc`，`60s` 刷新，跨 OTA / 软重启 / 堆自愈 100% 保留电量且 **0 次 Flash 擦写**）；Flash 快照 `id_kwh_flash` / `id_mark` 设为 `update_interval: never`（默认 `P1.电量 Flash 保存` 关闭时全程 **0 周期写盘**；仅在你主动修改 HA 配置项或记忆开关状态时，才由 `flash_write_interval: 5min` 合并落盘一次）。
+- **精简常驻内存、低碎片与网络防抖**：
+  - 裁撤日常闲置的 `:80` `web_server` 与 `json` 树分配器（保留断网热点 `captive_portal` 救援页与网页固件上传），ESP8266 静态 RAM 占用降至 **`45.3%`（`37,088 B / 81,920 B`）**，释放 **`44,832 B`（`~43.8 KiB`）** 充裕运行堆；
+  - `ondemand_mdns` 升级为 `180s` 离线发现窗口 + `15s` 重连防抖，配合 `api: max_connections: 3` 与双层堆碎片自愈守护，消除 HA 重启期间的组播堆抖动。
+- **计量精度、保护联锁与三层零重复结构**：
+  - **RAM `uint64_t[9]` 整数 Wh 累加**：彻底消除 IEEE-754 `float32` 在累计超过 `1,024 kWh` 后的小功率精度退化与 `32,768 kWh` 停滞问题，同时识别真实 24-bit `0xFFFFFF` 硬件计数器回绕并拦截清零伪跳变；
+  - **`M15` 硬件故障 `0ms` 拒合闸联锁 + `ON→ON` 幂等防呆 + 双重寄存器回读**：存在未复位过流/过压/过温报警位（`M15 != 0`）时 `0ms` 拒绝合闸并回弹开关状态；重复开启指令不误清 `C1.本次用电量`、不重复冲击磁保持线圈；`SY7T609` 驱动对 `ADDR_VMAX_TH` 与 `ADDR_ALARM_STICKY` 首尾双重回读校验并支持 `power_deadband: 0.05` 零点死区；
+  - **共享核心 + 硬件严格分目录**（默认关闭 `P12.指示灯节能模式`，首刷上电指示灯正常点亮；物理按键支持 **单击开关 / 双击 2h 定时充电 / 三击 8h 定时充电 / 长按 10s 恢复出厂**）：
+    - `esphome/common/.cmpower-core.yaml` + `esphome/components/{sy7t609,ondemand_mdns}`：单一零重复共享核心与组件；
+    - `esphome/standard-dual-relay/`：**原厂常规双继电器版**（`GPIO0` 主控 + `GPIO12` 分控电平一致保持 + `GPIO15` 10ms D 锁存时钟，`on_boot` `priority: 797` 确定性闭锁）；
+    - `esphome/latching-single-relay/`：**磁保持单继电器改装版**（`queued` 串行 `70ms` 双线圈置位/复位脉冲，稳态零线圈功耗，附 `power-outage-restore-example.yaml` 来电恢复示例与 `high-power-appliance-example.yaml` 大功率延时过载保护示例）。
 
 ---
 
@@ -79,14 +113,13 @@ CMPOWER W1 原厂云端已停服。设备配网连上路由器后，会解析 `p
 1. **拆机准备**：底壳隐藏螺丝为**三角螺丝**，需准备三角螺丝刀；烧录器使用 **3.3V USB-TTL**（严禁接 5V 到 ESP8266）。
 2. **接线与进烧录模式**：
    - 断电状态下连接主板上烧录焊盘的 **`3V3`、`GND`、`TX`、`RX`**（交叉接 TTL 的 `RX`/`TX`）；
-   - 将 **`GPIO0` 短接到 `GND`**，再给 USB-TTL 上电（或插拔 3.3V），进入 ESP8266 串口下载模式。
+   - 将 **`GPIO0` 短接到 `GND`**，再给 USB-TTL 上电，进入 ESP8266 串口下载模式。
 3. **备份原厂 Flash（强烈建议先备份）**：
    ```bash
    esptool --chip esp8266 --port <串口> --baud 460800 read_flash 0x0 0x400000 cmpower_stock_backup.bin
    ```
-4. **写入 ESPHome 整片固件**：
-   - 编译目标配置生成 `firmware.factory.bin`，刷入 `0x0` 起始地址（Flash 模式必须为 **`dio`**、容量 **`4MB`**）：
+4. **写入 ESPHome 整片固件**（直接刷入仓库现成的 `firmware/cmpower-w1-dual-v6.6.1.factory.bin`，Flash 模式必须为 **`dio`**、容量 **`4MB`**）：
    ```bash
-   esptool --chip esp8266 --port <串口> --baud 460800 write_flash -fm dio -fs 4MB 0x0 firmware.factory.bin
+   esptool --chip esp8266 --port <串口> --baud 460800 write_flash -fm dio -fs 4MB 0x0 firmware/cmpower-w1-dual-v6.6.1.factory.bin
    ```
-5. 刷完断开 `GPIO0` 与 `GND` 短接，装回外壳上电即可进入 ESPHome。
+5. 刷完断开 `GPIO0` 与 `GND` 短接，装回外壳上电，按第三节第 5 步连接热点配网即可。

@@ -61,6 +61,7 @@ CONF_OVERCURRENT_THRESHOLD = "overcurrent_threshold"
 CONF_OVERPOWER_THRESHOLD = "overpower_threshold"
 CONF_OVERTEMPERATURE_THRESHOLD = "overtemperature_threshold"
 CONF_ALARM_HOLD_COUNT = "alarm_hold_count"
+CONF_POWER_DEADBAND = "power_deadband"
 
 # 传感器键 -> setter 名称（新增读取数据时在此追加一行即可）
 SENSOR_SETTERS = {
@@ -148,6 +149,10 @@ _BASE_CONFIG_SCHEMA = (
                 min=0, min_included=False
             ),
             cv.Optional(CONF_ALARM_HOLD_COUNT, default=4): cv.int_range(min=1, max=255),
+            # 空载零点死区（默认 0.05 W），将 [-0.50 W, +deadband) 待机热漂噪声钳位为 0.00 W
+            cv.Optional(CONF_POWER_DEADBAND, default=0.05): cv.float_range(
+                min=0.0, max=5.0
+            ),
         }
     )
     .extend(cv.polling_component_schema("60s"))
@@ -304,6 +309,7 @@ async def to_code(config):
         )
     )
     cg.add(var.set_alarm_hold_count(config[CONF_ALARM_HOLD_COUNT]))
+    cg.add(var.set_power_deadband(config[CONF_POWER_DEADBAND]))
 
     # 传感器映射
     for key, setter in SENSOR_SETTERS.items():

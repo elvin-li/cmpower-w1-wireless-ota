@@ -3,6 +3,9 @@
 *.elf
 *.map
 __pycache__/
+*.pyc
+.DS_Store
 esphome/**/secrets.yaml
 esphome/**/.esphome/
 stage1/firmware.factory.bin
+stage1/ota_bridge.log

@@ -1,14 +1,12 @@
-# 客厅插线板。共享配置与固件版本号统一在 .cmpower-common.yaml 维护。
+# 中移 / 铁通 CMPOWER W1 插线板（磁保持单继电器改装版通用模板，v6.6.1）
 substitutions:
-  node_name: "living-room-power-strip"
-  node_name_friendly: "客厅插线板"
-  node_project_name: "CMCC.Living-Room-Power-Strip"
-  # 设备 IP。面板据此 ping / OTA；需在路由器给该设备做 DHCP 保留，IP 变了要改这里并重编译。
-  device_address: "192.168.1.125"
-  # 受控插口的负载希望断电来电后自动恢复断电前状态（2026-08-13 下午电网闪断
-  # 曾把 A1 打回 OFF），因此覆盖默认的 ALWAYS_OFF。
-  # 说明见 .cmpower-common.yaml 的"A1 上电恢复策略"。
-  relay_restore_mode: RESTORE_DEFAULT_ON
+  node_name: "cmpower-w1"
+  node_name_friendly: "中移插线板"
+  node_project_name: "CMCC.CMPOWER-W1"
+  # 默认使用 mDNS 主机名；如在路由器做了 DHCP 静态保留，可改为设备局域网 IP
+  device_address: "${node_name}.local"
+  # 默认断电来电后不自动吸合；希望来电恢复断电前状态可改为 RESTORE_DEFAULT_ON
+  relay_restore_mode: ALWAYS_OFF
 
 packages:
   device: !include .cmpower-common.yaml

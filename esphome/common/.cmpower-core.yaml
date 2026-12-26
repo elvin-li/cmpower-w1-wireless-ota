@@ -1,0 +1,1459 @@
+# =========================================================================================
+# CMCC CMPOWER W1/W2/205/253 — 极简高稳定性固件核心包 (.cmpower-core.yaml, v6.6.1)
+#
+# 架构分层（消除 ~99% 重复 YAML，严守继电器硬件安全隔离）：
+#   - .cmpower-core.yaml        : 全部共享计量、保护联锁、整数电量累加、定时/节能/自愈与实体定义
+#   - .cmpower-common.yaml      : 5 台磁保持继电器插排（70ms 双线圈脉冲 + GPIO15 锁存脉冲）
+#   - .cmpower-common-dual.yaml : 2 台原厂双继电器插排（GPIO0 主 + GPIO12 从 + GPIO15 D 锁存时钟）
+#
+# 内存与精度策略（ESP8266 / ESP-12E 80KB RAM）：
+#   1. 零 Arduino String 拼接；运行时间采用固定缓冲 uptime text_sensor。
+#   2. 电量累加在 RAM 中采用 uint64_t[9] 整数 Wh（id_wh_acc），彻底消除 IEEE-754 float32
+#      在 >1,024 kWh 时的精度劣化与 32,768 kWh 停滞问题；Flash 快照保持 float[9]（36B）
+#      100% 二进制兼容，OTA 升级不丢历史电量。
+#   3. esphome.on_shutdown 自动将最新电量写入 id_kwh_flash，消除 OTA / P8 重启丢失近 3 小时电量。
+#   4. A1.开关内置 M15 锁存保护报警 0ms 拒合闸联锁 + ON->ON 幂等防呆（本地定时器或重复开指令
+#      不再清零 C1.本次用电量，也不重复冲击磁保持线圈）。
+#
+# 电量数组索引（id_wh_acc / id_kwh / id_kwh_flash 共用同一顺序）：
+#   0=C1 本次   1=C2 上次   2=C3 今日   3=C4 昨日
+#   4=C5 本月   5=C6 上月   6=C7 今年   7=C8 去年   8=C9 累计
+# =========================================================================================
+substitutions:
+  # ---- 硬件引脚 ----
+  button_pin: GPIO4
+  relay_reset_pin: GPIO0
+  relay_set_pin: GPIO12
+  relay_latch_pin: GPIO15
+  led_blue_pin: GPIO16
+  led_red_pin: GPIO14
+  led_white_pin: GPIO5
+  meter_tx_pin: GPIO1
+  meter_rx_pin: GPIO3
+
+  # ---- 设备标识（由各设备 YAML 覆盖）----
+  node_name: "cmpower-w1"
+  node_name_friendly: "cmpower-w1"
+  node_name_add_mac_suffix: "false"
+  node_project_name: "CMCC.CMPOWER-W1"
+  node_project_version: "v6.6.1"
+  node_build_min_version: "2026.12.2"
+  device_address: "${node_name}.local"
+
+  # ---- A1 上电恢复策略 ----
+  relay_restore_mode: ALWAYS_OFF
+
+  # ---- SY7T609 瞬时过流 / 过功率门槛与零点死区 ----
+  overcurrent_threshold: "10"
+  overpower_threshold: "2200"
+  power_deadband: "0.05"
+
+  # ---- 额定过载延时（秒，0 = 仅芯片瞬时门槛）----
+  protection_rated_current: 10
+  protection_rated_power: 2200
+  protection_oc_op_hold_s: 0
+
+  # ---- 计量轮询周期与电量上报步进 ----
+  meter_update_interval: 5s
+  energy_report_step: "0.01"
+
+  # ---- 堆内存自愈门限 ----
+  heap_guard_min_free: "10000"
+  heap_guard_soft_free: "16000"
+  heap_guard_max_frag: "75"
+  heap_guard_hold: 10min
+  heap_guard_max_wait: 6h
+
+###########################################################################################
+# ESPHome 基础生命周期
+###########################################################################################
+esphome:
+  name: ${node_name}
+  friendly_name: ${node_name_friendly}
+  project:
+    name: ${node_project_name}
+    version: ${node_project_version}
+  name_add_mac_suffix: ${node_name_add_mac_suffix}
+  min_version: ${node_build_min_version}
+  on_boot:
+    # 模板开关在 setup_priority 798 完成恢复，这里（优先级 0）已能读到 P1 与 A1 状态。
+    - priority: 0
+      then:
+        - lambda: |-
+            if (id(id_mark_rtc)[0] == 0 && id(id_mark)[0] > 0) {
+              for (int i = 0; i < 3; i++) {
+                id(id_mark_rtc)[i] = id(id_mark)[i];
+              }
+            }
+            float rtc_saved[9]{};
+            float flash_saved[9]{};
+            bool has_rtc = false;
+            bool has_flash = false;
+            for (int i = 0; i < 9; i++) {
+              const float rv = id(id_kwh_rtc)[i];
+              rtc_saved[i] = (std::isfinite(rv) && rv > 0.0f) ? rv : 0.0f;
+              if (rtc_saved[i] > 0.0f)
+                has_rtc = true;
+              const float fv = id(id_kwh_flash)[i];
+              flash_saved[i] = (std::isfinite(fv) && fv > 0.0f) ? fv : 0.0f;
+              if (flash_saved[i] > 0.0f)
+                has_flash = true;
+            }
+            if (has_rtc || id(id_switch_energy_save).state || has_flash) {
+              float saved[9]{};
+              for (int i = 0; i < 9; i++) {
+                saved[i] = has_rtc ? rtc_saved[i] : flash_saved[i];
+              }
+              if (id(id_relay_logical_on)) {
+                // RESTORE_DEFAULT_ON 已在 setup_priority 798 合闸开启新会话：前次会话 C1 结转入 C2，当前新会话 C1 保持 0
+                id(id_kwh)[0] = 0.0f;
+                id(id_kwh)[1] = (saved[0] > 0.0f) ? saved[0] : saved[1];
+              } else {
+                id(id_kwh)[0] = saved[0];
+                id(id_kwh)[1] = saved[1];
+              }
+              for (int i = 2; i < 9; i++) {
+                id(id_kwh)[i] = saved[i];
+              }
+            }
+            float total = id(id_kwh)[8];
+            for (int i = 0; i < 8; i++) {
+              total = std::max(total, id(id_kwh)[i]);
+            }
+            id(id_kwh)[8] = total;
+            for (int i = 0; i < 9; i++) {
+              const double wh = static_cast<double>(id(id_kwh)[i]) * 1000.0;
+              id(id_wh_acc)[i] = (wh > 0.0) ? static_cast<uint64_t>(std::llround(wh)) : 0ULL;
+              id(id_kwh)[i] = static_cast<float>(static_cast<double>(id(id_wh_acc)[i]) / 1000.0);
+              id(id_kwh_rtc)[i] = id(id_kwh)[i];
+            }
+            if (!id(id_sensor_protection_reason).has_state()) {
+              id(id_sensor_protection_reason).publish_state("正常");
+            }
+        - script.execute: id_script_publish_energy
+    - priority: -100
+      then:
+        - if:
+            condition:
+              switch.is_on: id_switch_led_energy_saving
+            then:
+              - script.execute: id_script_leds_off
+  # 受控重启（OTA 升级 / P8.设备重启 / 堆自愈）前无条件同步 RTC SRAM 快照（0 Flash 磨损），
+  # 仅在用户显式开启 P1.电量 Flash 保存时才同步 Flash 快照（日常运行 0 周期写盘）。
+  on_shutdown:
+    priority: 600
+    then:
+      - lambda: |-
+          for (int i = 0; i < 9; i++) {
+            id(id_kwh_rtc)[i] = id(id_kwh)[i];
+          }
+          if (id(id_switch_energy_save).state) {
+            for (int i = 0; i < 9; i++) {
+              id(id_kwh_flash)[i] = id(id_kwh)[i];
+            }
+            for (int i = 0; i < 3; i++) {
+              id(id_mark)[i] = id(id_mark_rtc)[i];
+            }
+          }
+
+esp8266:
+  board: esp12e
+  restore_from_flash: true
+
+preferences:
+  # 零非必要写盘策略：仅当配置项实际变更时才合并落盘，无配置改动时 s_flash_dirty==false 永不擦写
+  flash_write_interval: 5min
+
+safe_mode:
+  # 启动计数强制驻留 ESP8266 RTC SRAM，杜绝重启写 Flash
+  storage: rtc
+
+external_components:
+  - source: ../components
+    components: [ sy7t609, ondemand_mdns ]
+
+logger:
+  level: NONE
+  baud_rate: 0
+  tx_buffer_size: 160
+
+api:
+  reboot_timeout: 0s
+  max_connections: 3
+
+ota:
+  platform: esphome
+
+mdns:
+  disabled: true
+
+ondemand_mdns:
+  # HA / UniHome 常规重启约 45~120s：拉长至 180s 配合 15s 重连防抖，消除日常重启 mDNS 堆抖动
+  grace_period: 180s
+
+# 裁撤 24h 常驻 :80 WebServer（立省 ~5~6 KB 连续堆内存并消除端口扫描碎片），保留断网 Captive Portal 救援页
+captive_portal:
+
+###########################################################################################
+# 1. 控制与系统设置开关
+###########################################################################################
+switch:
+  # A1.开关：内置 0ms 故障保护闭锁 + ON->ON 幂等防清零保护
+  - platform: template
+    id: id_power_key_logic
+    name: "A1.开关"
+    optimistic: true
+    restore_mode: ${relay_restore_mode}
+    icon: "mdi:power"
+    turn_on_action:
+      - if:
+          condition:
+            lambda: |-
+              if (!id(id_switch_meter_protection).state || !id(id_sensor_alarm_status).has_state()) {
+                return false;
+              }
+              const float raw = id(id_sensor_alarm_status).get_raw_state();
+              return std::isfinite(raw) &&
+                     ((static_cast<uint32_t>(raw) & sy7t609::ALARM_PROTECTION_MASK) != 0u);
+          then:
+            # 存在未复位的硬件保护锁存报警（M15 != 0）：0ms 拒绝物理合闸，并在 optimistic 发布后立即回弹 OFF
+            - script.execute: id_script_reject_protected_turn_on
+          else:
+            - if:
+                condition:
+                  lambda: return !id(id_relay_logical_on);
+                then:
+                  - lambda: |-
+                      id(id_relay_logical_on) = true;
+                      if (id(id_wh_acc)[0] > 0ULL) {
+                        id(id_wh_acc)[1] = id(id_wh_acc)[0];
+                        id(id_kwh)[1] = id(id_kwh)[0];
+                        id(id_sensor_energy_last_session).publish_state(id(id_kwh)[1]);
+                      }
+                      id(id_wh_acc)[0] = 0ULL;
+                      id(id_kwh)[0] = 0.0f;
+                      id(id_sensor_energy_current_session).publish_state(0.0f);
+                  - if:
+                      condition:
+                        switch.is_off: id_switch_led_energy_saving
+                      then:
+                        - light.turn_on: id_led_white
+                  - script.execute:
+                      id: id_script_relay_drive
+                      target_on: true
+    turn_off_action:
+      - lambda: |-
+          const bool was_logical_on = id(id_relay_logical_on);
+          const bool was_rejecting = id(id_rejecting_turn_on);
+          id(id_relay_logical_on) = false;
+          id(id_rejecting_turn_on) = false;
+          id(id_should_drive_off) = was_logical_on || !was_rejecting;
+      - script.stop: id_timer_2h_charge
+      - script.stop: id_timer_8h_charge
+      - script.stop: id_script_auto_off_timer
+      - light.turn_off: id_led_white
+      - if:
+          condition:
+            lambda: return id(id_should_drive_off);
+          then:
+            - script.execute:
+                id: id_script_relay_drive
+                target_on: false
+
+  # A5.按键锁
+  - platform: template
+    name: "A5.按键锁"
+    id: id_switch_button_lock
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+    icon: "mdi:lock-outline"
+
+  # P1.电量 Flash 保存（默认关闭=全程 0 电量写 Flash，热重启靠 RTC 保持；开启时也仅在受控重启/切换时快照，禁止周期擦写）
+  - platform: template
+    name: "P1.电量 Flash 保存"
+    id: id_switch_energy_save
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+    entity_category: config
+    icon: "mdi:content-save"
+    on_turn_on:
+      - script.execute: id_script_snapshot_energy
+
+  # P2.节能关机模式
+  - platform: template
+    name: "P2.节能关机模式"
+    id: id_switch_auto_off_enable
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+    entity_category: config
+    icon: "mdi:leaf"
+    turn_off_action:
+      - script.stop: id_script_auto_off_timer
+
+  # P5.定时器1使能
+  - platform: template
+    name: "P5.定时器1使能"
+    id: id_switch_timer1_enable
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+    entity_category: config
+    icon: "mdi:clock-outline"
+
+  # P6.定时器2使能
+  - platform: template
+    name: "P6.定时器2使能"
+    id: id_switch_timer2_enable
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+    entity_category: config
+    icon: "mdi:clock-outline"
+
+  # P7.确认操作开关
+  - platform: template
+    name: "P7.确认操作开关"
+    id: id_switch_operate_confirm
+    optimistic: true
+    restore_mode: ALWAYS_OFF
+    entity_category: config
+
+  # P12.指示灯节能模式
+  - platform: template
+    name: "P12.指示灯节能模式"
+    id: id_switch_led_energy_saving
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+    entity_category: config
+    icon: "mdi:lightbulb-off-outline"
+    turn_on_action:
+      - script.execute: id_script_leds_off
+
+  # P13.计量芯片原生保护
+  - platform: template
+    name: "P13.过压过流过温保护"
+    id: id_switch_meter_protection
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+    entity_category: config
+    icon: "mdi:shield-check"
+
+  # 隐藏的内部系统开关
+  - platform: restart
+    name: "system-Restart"
+    id: id_restart
+    internal: true
+
+  - platform: factory_reset
+    name: "system-FactoryReset"
+    id: id_factoryreset
+    internal: true
+
+  - platform: template
+    name: "system-FactoryResetAll"
+    id: id_factoryreset_with_energy_counter
+    optimistic: true
+    restore_mode: ALWAYS_OFF
+    internal: true
+    turn_on_action:
+      - sy7t609.reset_energy: id_sensor_sy7t609
+      - delay: 200ms
+      - script.execute: id_script_clear_energy
+      - switch.toggle: id_factoryreset
+
+###########################################################################################
+# 2. 参数设置 (Number & Button)
+###########################################################################################
+number:
+  - platform: template
+    name: "P3.节能待机阈值(W)"
+    id: id_number_auto_off_threshold
+    min_value: 1
+    max_value: 200
+    step: 1
+    initial_value: 10
+    unit_of_measurement: "W"
+    optimistic: true
+    restore_value: true
+    entity_category: config
+    icon: "mdi:flash-off"
+
+  - platform: template
+    name: "P4.节能延迟(分钟)"
+    id: id_number_auto_off_delay
+    min_value: 1
+    max_value: 120
+    step: 1
+    initial_value: 10
+    unit_of_measurement: "min"
+    optimistic: true
+    restore_value: true
+    entity_category: config
+    icon: "mdi:timer-sand"
+
+  - platform: template
+    name: "P14.电压校准参考值"
+    id: id_number_calibration_voltage
+    min_value: 180
+    max_value: 260
+    step: 0.1
+    initial_value: 220
+    unit_of_measurement: "V"
+    optimistic: true
+    restore_value: true
+    entity_category: config
+    icon: "mdi:sine-wave"
+
+  - platform: template
+    name: "P15.电流校准参考值"
+    id: id_number_calibration_current
+    min_value: 0.1
+    max_value: 10
+    step: 0.001
+    initial_value: 1
+    unit_of_measurement: "A"
+    optimistic: true
+    restore_value: true
+    entity_category: config
+    icon: "mdi:current-ac"
+
+  - platform: template
+    name: "P5a.定时1-开启小时"
+    id: id_timer1_on_hour
+    min_value: 0
+    max_value: 23
+    step: 1
+    initial_value: 8
+    optimistic: true
+    restore_value: true
+    entity_category: config
+
+  - platform: template
+    name: "P5b.定时1-开启分钟"
+    id: id_timer1_on_min
+    min_value: 0
+    max_value: 59
+    step: 1
+    initial_value: 0
+    optimistic: true
+    restore_value: true
+    entity_category: config
+
+  - platform: template
+    name: "P5c.定时1-关闭小时"
+    id: id_timer1_off_hour
+    min_value: 0
+    max_value: 23
+    step: 1
+    initial_value: 12
+    optimistic: true
+    restore_value: true
+    entity_category: config
+
+  - platform: template
+    name: "P5d.定时1-关闭分钟"
+    id: id_timer1_off_min
+    min_value: 0
+    max_value: 59
+    step: 1
+    initial_value: 0
+    optimistic: true
+    restore_value: true
+    entity_category: config
+
+  - platform: template
+    name: "P6a.定时2-开启小时"
+    id: id_timer2_on_hour
+    min_value: 0
+    max_value: 23
+    step: 1
+    initial_value: 18
+    optimistic: true
+    restore_value: true
+    entity_category: config
+
+  - platform: template
+    name: "P6b.定时2-开启分钟"
+    id: id_timer2_on_min
+    min_value: 0
+    max_value: 59
+    step: 1
+    initial_value: 0
+    optimistic: true
+    restore_value: true
+    entity_category: config
+
+  - platform: template
+    name: "P6c.定时2-关闭小时"
+    id: id_timer2_off_hour
+    min_value: 0
+    max_value: 23
+    step: 1
+    initial_value: 22
+    optimistic: true
+    restore_value: true
+    entity_category: config
+
+  - platform: template
+    name: "P6d.定时2-关闭分钟"
+    id: id_timer2_off_min
+    min_value: 0
+    max_value: 59
+    step: 1
+    initial_value: 0
+    optimistic: true
+    restore_value: true
+    entity_category: config
+
+button:
+  - platform: output
+    id: id_trigger_relay_latch
+    output: id_pin_relay_latch
+    duration: 10ms
+    internal: true
+
+  - platform: restart
+    name: "P8.设备重启"
+    id: id_button_restart
+    entity_category: diagnostic
+    icon: "mdi:restart"
+
+  - platform: template
+    name: "P9.恢复出厂设置"
+    id: id_button_factory_reset
+    entity_category: config
+    icon: "mdi:factory"
+    on_press:
+      then:
+        - if:
+            condition:
+              switch.is_on: id_switch_operate_confirm
+            then:
+              - switch.turn_off: id_switch_operate_confirm
+              - switch.turn_on: id_factoryreset_with_energy_counter
+
+  - platform: template
+    name: "P10.清理计量缓存"
+    id: id_button_clear_meter_cache
+    entity_category: config
+    icon: "mdi:database-refresh"
+    on_press:
+      then:
+        - if:
+            condition:
+              switch.is_on: id_switch_operate_confirm
+            then:
+              - switch.turn_off: id_switch_operate_confirm
+              - sy7t609.reset_energy: id_sensor_sy7t609
+              - delay: 200ms
+              - script.execute: id_script_clear_energy
+
+  - platform: template
+    name: "P11.重置计量校准"
+    id: id_button_reset_meter_calibration
+    entity_category: config
+    icon: "mdi:tune-variant"
+    on_press:
+      then:
+        - if:
+            condition:
+              switch.is_on: id_switch_operate_confirm
+            then:
+              - sy7t609.reset_calibration: id_sensor_sy7t609
+              - switch.turn_off: id_switch_operate_confirm
+
+  - platform: template
+    name: "P16.校准电压"
+    id: id_button_calibrate_voltage
+    entity_category: config
+    icon: "mdi:sine-wave"
+    on_press:
+      then:
+        - if:
+            condition:
+              switch.is_on: id_switch_operate_confirm
+            then:
+              - sy7t609.calibrate_voltage:
+                  id: id_sensor_sy7t609
+                  value: !lambda return id(id_number_calibration_voltage).state;
+              - switch.turn_off: id_switch_operate_confirm
+
+  - platform: template
+    name: "P17.校准电流"
+    id: id_button_calibrate_current
+    entity_category: config
+    icon: "mdi:current-ac"
+    on_press:
+      then:
+        - if:
+            condition:
+              switch.is_on: id_switch_operate_confirm
+            then:
+              - sy7t609.calibrate_current:
+                  id: id_sensor_sy7t609
+                  value: !lambda return id(id_number_calibration_current).state;
+              - switch.turn_off: id_switch_operate_confirm
+
+  - platform: template
+    name: "P18.保存计量校准"
+    id: id_button_save_meter_calibration
+    entity_category: config
+    icon: "mdi:content-save-cog"
+    on_press:
+      then:
+        - if:
+            condition:
+              switch.is_on: id_switch_operate_confirm
+            then:
+              - sy7t609.save_calibration: id_sensor_sy7t609
+              - switch.turn_off: id_switch_operate_confirm
+
+  - platform: template
+    name: "P19.复位保护报警"
+    id: id_button_reset_meter_alarms
+    entity_category: config
+    icon: "mdi:shield-refresh"
+    on_press:
+      then:
+        - if:
+            condition:
+              switch.is_on: id_switch_operate_confirm
+            then:
+              - sy7t609.reset_alarms: id_sensor_sy7t609
+              - lambda: id(id_sensor_protection_reason).publish_state("正常");
+              - switch.turn_off: id_switch_operate_confirm
+
+###########################################################################################
+# 3. 硬件输出与指示灯
+###########################################################################################
+output:
+  - platform: gpio
+    id: id_pin_relay_latch
+    pin:
+      number: ${relay_latch_pin}
+      inverted: true
+
+  - platform: gpio
+    id: id_pin_relay_set
+    pin:
+      number: ${relay_set_pin}
+      inverted: true
+
+  - platform: gpio
+    id: id_pin_relay_reset
+    pin:
+      number: ${relay_reset_pin}
+      inverted: true
+
+  - platform: gpio
+    id: id_pin_led_white
+    pin:
+      number: ${led_white_pin}
+      inverted: true
+
+  - platform: gpio
+    id: id_pin_led_blue
+    pin:
+      number: ${led_blue_pin}
+      inverted: true
+
+light:
+  - platform: binary
+    name: "L1.白色指示灯"
+    id: id_led_white
+    output: id_pin_led_white
+    restore_mode: ALWAYS_OFF
+    effects:
+      - strobe:
+          name: "fast"
+          colors:
+            - state: true
+              duration: 200ms
+            - state: false
+              duration: 200ms
+      - strobe:
+          name: "slow"
+          colors:
+            - state: true
+              duration: 600ms
+            - state: false
+              duration: 600ms
+
+  - platform: binary
+    name: "L2.蓝色指示灯"
+    id: id_led_blue
+    output: id_pin_led_blue
+    restore_mode: ALWAYS_OFF
+    effects:
+      - strobe:
+          name: "fast"
+          colors:
+            - state: true
+              duration: 100ms
+            - state: false
+              duration: 100ms
+      - strobe:
+          name: "slow"
+          colors:
+            - state: true
+              duration: 500ms
+            - state: false
+              duration: 500ms
+
+  - platform: status_led
+    name: "L3.红色指示灯"
+    id: id_led_red
+    pin:
+      number: ${led_red_pin}
+      inverted: true
+
+###########################################################################################
+# 4. 共享业务逻辑脚本（硬件特化的 id_script_relay_drive 仅在硬件派生包中定义）
+###########################################################################################
+script:
+  # ---- 故障锁存期间拒绝合闸并回弹乐观开关状态（已处于逻辑分闸时不重复激励磁保持复位线圈）----
+  - id: id_script_reject_protected_turn_on
+    mode: restart
+    then:
+      - delay: 10ms
+      - lambda: id(id_rejecting_turn_on) = true;
+      - switch.turn_off: id_power_key_logic
+
+  # ---- 指示灯统一熄灭 ----
+  - id: id_script_leds_off
+    then:
+      - light.turn_off: id_led_white
+      - light.turn_off: id_led_blue
+      - light.turn_off: id_led_red
+
+  # ---- 额定过载延时保护 ----
+  - id: id_script_eval_rated_oc_op
+    mode: restart
+    then:
+      - lambda: |-
+          const int hold_s = ${protection_oc_op_hold_s};
+          if (hold_s <= 0) {
+            return;
+          }
+          if (!id(id_switch_meter_protection).state) {
+            id(id_script_delayed_rated_trip).stop();
+            return;
+          }
+          const float amps = id(id_sensor_current).state;
+          const float watts = id(id_sensor_power).state;
+          const float rated_i = ${protection_rated_current};
+          const float rated_p = ${protection_rated_power};
+          const bool over =
+              (std::isfinite(amps) && amps >= rated_i) ||
+              (std::isfinite(watts) && watts >= rated_p);
+          if (over) {
+            if (!id(id_script_delayed_rated_trip).is_running()) {
+              id(id_script_delayed_rated_trip).execute();
+            }
+          } else {
+            id(id_script_delayed_rated_trip).stop();
+          }
+
+  - id: id_script_delayed_rated_trip
+    mode: single
+    then:
+      - delay: ${protection_oc_op_hold_s}s
+      - lambda: |-
+          if (!id(id_switch_meter_protection).state) {
+            return;
+          }
+          const float amps = id(id_sensor_current).state;
+          const float watts = id(id_sensor_power).state;
+          const float rated_i = ${protection_rated_current};
+          const float rated_p = ${protection_rated_power};
+          const bool over_p = std::isfinite(watts) && watts >= rated_p;
+          const bool over_i = std::isfinite(amps) && amps >= rated_i;
+          if (!over_p && !over_i) {
+            return;
+          }
+          const char *reason = over_p ? "过功率保护" : "过流保护";
+          if (id(id_sensor_protection_reason).state != reason) {
+            id(id_sensor_protection_reason).publish_state(reason);
+          }
+          if (id(id_power_key_logic).state) {
+            id(id_power_key_logic).turn_off();
+          }
+
+  # ---- 电量实体批量发布 ----
+  - id: id_script_publish_energy
+    then:
+      - lambda: |-
+          sensor::Sensor *const c[9] = {
+              id(id_sensor_energy_current_session), id(id_sensor_energy_last_session),
+              id(id_sensor_energy_today),           id(id_sensor_energy_yesterday),
+              id(id_sensor_energy_this_month),      id(id_sensor_energy_last_month),
+              id(id_sensor_energy_this_year),       id(id_sensor_energy_last_year),
+              id(id_sensor_energy_total_accumulated)};
+          for (int i = 0; i < 9; i++) {
+            c[i]->publish_state(id(id_kwh)[i]);
+          }
+
+  # ---- 清零全部软件累计值与持久化快照 ----
+  - id: id_script_clear_energy
+    then:
+      - lambda: |-
+          for (int i = 0; i < 9; i++) {
+            id(id_wh_acc)[i] = 0ULL;
+            id(id_kwh)[i] = 0.0f;
+            id(id_kwh_rtc)[i] = 0.0f;
+            id(id_kwh_flash)[i] = 0.0f;
+          }
+          for (int i = 0; i < 3; i++) {
+            id(id_mark_rtc)[i] = 0;
+            id(id_mark)[i] = 0;
+          }
+          id(id_have_baseline) = false;
+          id(id_last_raw_wh_u32) = 0u;
+      - script.execute: id_script_publish_energy
+
+  # ---- 把内存值同步至 RTC (零磨损) 并在开启 P1 时更新 Flash 缓冲 ----
+  - id: id_script_snapshot_energy
+    then:
+      - lambda: |-
+          for (int i = 0; i < 9; i++) {
+            id(id_kwh_rtc)[i] = id(id_kwh)[i];
+          }
+          if (id(id_switch_energy_save).state) {
+            for (int i = 0; i < 9; i++) {
+              id(id_kwh_flash)[i] = id(id_kwh)[i];
+            }
+            for (int i = 0; i < 3; i++) {
+              id(id_mark)[i] = id(id_mark_rtc)[i];
+            }
+          }
+
+  # ---- 本地定时器判定（仅在状态需翻转时动作，避免已开启时误清 C1）----
+  - id: id_script_timer_check
+    parameters:
+      enabled: bool
+      on_minute: int
+      off_minute: int
+      now_minute: int
+    then:
+      - lambda: |-
+          if (!enabled || now_minute < 0) return;
+          if (now_minute == on_minute) {
+            if (!id(id_power_key_logic).state) {
+              id(id_power_key_logic).turn_on();
+            }
+          } else if (now_minute == off_minute) {
+            if (id(id_power_key_logic).state) {
+              id(id_power_key_logic).turn_off();
+            }
+          }
+
+  # ---- 双击：2 小时定时充电模式（若已开启则保留 C1 本次电量并重置倒计时）----
+  - id: id_timer_2h_charge
+    mode: restart
+    then:
+      - if:
+          condition:
+            switch.is_off: id_power_key_logic
+          then:
+            - switch.turn_on: id_power_key_logic
+      - if:
+          condition:
+            lambda: return id(id_relay_logical_on);
+          then:
+            - if:
+                condition:
+                  switch.is_off: id_switch_led_energy_saving
+                then:
+                  - light.turn_on:
+                      id: id_led_white
+                      effect: "fast"
+            - delay: 2h
+            - switch.turn_off: id_power_key_logic
+
+  # ---- 三击：8 小时定时充电模式（若已开启则保留 C1 本次电量并重置倒计时）----
+  - id: id_timer_8h_charge
+    mode: restart
+    then:
+      - if:
+          condition:
+            switch.is_off: id_power_key_logic
+          then:
+            - switch.turn_on: id_power_key_logic
+      - if:
+          condition:
+            lambda: return id(id_relay_logical_on);
+          then:
+            - if:
+                condition:
+                  switch.is_off: id_switch_led_energy_saving
+                then:
+                  - light.turn_on:
+                      id: id_led_white
+                      effect: "slow"
+            - delay: 8h
+            - switch.turn_off: id_power_key_logic
+
+  # ---- 堆内存自愈 ----
+  - id: id_script_heap_guard
+    mode: single
+    then:
+      - delay: ${heap_guard_hold}
+      - wait_until:
+          condition:
+            switch.is_off: id_power_key_logic
+          timeout: ${heap_guard_max_wait}
+      - if:
+          condition:
+            switch.is_on: id_switch_energy_save
+          then:
+            - script.execute: id_script_snapshot_energy
+      - switch.turn_on: id_restart
+
+  # ---- 节能自动关机延时 ----
+  - id: id_script_auto_off_timer
+    mode: restart
+    then:
+      - delay: !lambda |-
+          return (uint32_t) (id(id_number_auto_off_delay).state * 60.0f * 1000.0f);
+      - switch.turn_off: id_power_key_logic
+
+###########################################################################################
+# 5. 多功能物理按键 (含按键锁判别)
+###########################################################################################
+binary_sensor:
+  - platform: gpio
+    id: id_power_key
+    internal: true
+    pin:
+      number: ${button_pin}
+      inverted: true
+      mode:
+        input: true
+        pullup: true
+    filters:
+      - delayed_on_off: 20ms
+    on_multi_click:
+      - timing:
+          - ON for at least 10s
+        then:
+          - switch.turn_on: id_factoryreset_with_energy_counter
+        invalid_cooldown: 0s
+
+      - timing:
+          - ON for at most 0.4s
+          - OFF for at most 0.4s
+          - ON for at most 0.4s
+          - OFF for at most 0.4s
+          - ON for at most 0.4s
+          - OFF for at least 0.2s
+        then:
+          - if:
+              condition:
+                switch.is_off: id_switch_button_lock
+              then:
+                - script.execute: id_timer_8h_charge
+        invalid_cooldown: 0s
+
+      - timing:
+          - ON for at most 0.4s
+          - OFF for at most 0.4s
+          - ON for at most 0.4s
+          - OFF for at least 0.2s
+        then:
+          - if:
+              condition:
+                switch.is_off: id_switch_button_lock
+              then:
+                - script.execute: id_timer_2h_charge
+        invalid_cooldown: 0s
+
+      - timing:
+          - ON for at most 1.2s
+          - OFF for at least 0.2s
+        then:
+          - if:
+              condition:
+                switch.is_off: id_switch_button_lock
+              then:
+                - switch.toggle: id_power_key_logic
+        invalid_cooldown: 0s
+
+  - platform: status
+    name: "M2.连接状态"
+    id: id_sensor_linkstatus
+    entity_category: diagnostic
+
+###########################################################################################
+# 6. 时间：时钟显示 / 本地定时器 / 跨天跨月跨年结算
+###########################################################################################
+time:
+  - platform: sntp
+    id: id_time
+    timezone: "Asia/Shanghai"
+    update_interval: 6h
+    servers:
+      - ntp.aliyun.com
+    on_time:
+      - seconds: 0
+        then:
+          - lambda: |-
+              auto t = id(id_time).now();
+              if (!t.is_valid()) return;
+
+              char buf[9];
+              snprintf(buf, sizeof(buf), "%02d:%02d", t.hour, t.minute);
+              id(id_sensor_system_time).publish_state(buf);
+
+              const int32_t cur_day = t.year * 10000 + t.month * 100 + t.day_of_month;
+              const int32_t cur_month = t.year * 100 + t.month;
+              const int32_t cur_year = t.year;
+
+              if (id(id_mark_rtc)[0] == 0) {
+                id(id_mark_rtc)[0] = cur_day;
+                id(id_mark_rtc)[1] = cur_month;
+                id(id_mark_rtc)[2] = cur_year;
+                return;
+              }
+
+              bool rolled = false;
+              if (cur_day != id(id_mark_rtc)[0]) {
+                id(id_wh_acc)[3] = id(id_wh_acc)[2];
+                id(id_kwh)[3] = id(id_kwh)[2];
+                id(id_wh_acc)[2] = 0ULL;
+                id(id_kwh)[2] = 0.0f;
+                id(id_mark_rtc)[0] = cur_day;
+                rolled = true;
+              }
+              if (cur_month != id(id_mark_rtc)[1]) {
+                id(id_wh_acc)[5] = id(id_wh_acc)[4];
+                id(id_kwh)[5] = id(id_kwh)[4];
+                id(id_wh_acc)[4] = 0ULL;
+                id(id_kwh)[4] = 0.0f;
+                id(id_mark_rtc)[1] = cur_month;
+                rolled = true;
+              }
+              if (cur_year != id(id_mark_rtc)[2]) {
+                id(id_wh_acc)[7] = id(id_wh_acc)[6];
+                id(id_kwh)[7] = id(id_kwh)[6];
+                id(id_wh_acc)[6] = 0ULL;
+                id(id_kwh)[6] = 0.0f;
+                id(id_mark_rtc)[2] = cur_year;
+                rolled = true;
+              }
+              if (rolled) {
+                for (int i = 0; i < 9; i++) {
+                  id(id_kwh_rtc)[i] = id(id_kwh)[i];
+                }
+                id(id_script_publish_energy).execute();
+              }
+          - script.execute:
+              id: id_script_timer_check
+              enabled: !lambda return id(id_switch_timer1_enable).state;
+              on_minute: !lambda return (int) id(id_timer1_on_hour).state * 60 + (int) id(id_timer1_on_min).state;
+              off_minute: !lambda return (int) id(id_timer1_off_hour).state * 60 + (int) id(id_timer1_off_min).state;
+              now_minute: !lambda |-
+                auto t = id(id_time).now();
+                return t.is_valid() ? (t.hour * 60 + t.minute) : -1;
+          - script.execute:
+              id: id_script_timer_check
+              enabled: !lambda return id(id_switch_timer2_enable).state;
+              on_minute: !lambda return (int) id(id_timer2_on_hour).state * 60 + (int) id(id_timer2_on_min).state;
+              off_minute: !lambda return (int) id(id_timer2_off_hour).state * 60 + (int) id(id_timer2_off_min).state;
+              now_minute: !lambda |-
+                auto t = id(id_time).now();
+                return t.is_valid() ? (t.hour * 60 + t.minute) : -1;
+
+###########################################################################################
+# 7. UART 计量与精确整数 Wh 电量统计
+###########################################################################################
+uart:
+  tx_pin: ${meter_tx_pin}
+  rx_pin: ${meter_rx_pin}
+  baud_rate: 9600
+  stop_bits: 1
+  data_bits: 8
+  parity: NONE
+  rx_buffer_size: 64
+
+debug:
+  update_interval: 5min
+
+sensor:
+  - platform: sy7t609
+    id: id_sensor_sy7t609
+    undervoltage_threshold: 175
+    overvoltage_threshold: 250
+    overcurrent_threshold: ${overcurrent_threshold}
+    overpower_threshold: ${overpower_threshold}
+    overtemperature_threshold: 85
+    alarm_hold_count: 4
+    power_deadband: ${power_deadband}
+    update_interval: ${meter_update_interval}
+    alarm_status:
+      name: "M15.原生报警位"
+      id: id_sensor_alarm_status
+      entity_category: diagnostic
+      filters:
+        - lambda: return (float) ((uint32_t) x & sy7t609::ALARM_PROTECTION_MASK);
+        - delta: 0
+      on_raw_value:
+        then:
+          - lambda: |-
+              const uint32_t alarm = (uint32_t) x;
+              if (!id(id_switch_meter_protection).state ||
+                  (alarm & sy7t609::ALARM_PROTECTION_MASK) == 0) {
+                return;
+              }
+              const char *reason = "计量保护";
+              if (alarm & sy7t609::ALARM_OVERTEMP) reason = "过温保护";
+              else if (alarm & sy7t609::ALARM_OVERCURRENT) reason = "过流保护";
+              else if (alarm & sy7t609::ALARM_OVERPOWER) reason = "过功率保护";
+              else if (alarm & sy7t609::ALARM_OVERVOLT) reason = "过压保护";
+              else if (alarm & sy7t609::ALARM_UNDERVOLT) reason = "欠压保护";
+              if (id(id_sensor_protection_reason).state != reason) {
+                id(id_sensor_protection_reason).publish_state(reason);
+              }
+              if (id(id_power_key_logic).state) {
+                id(id_power_key_logic).turn_off();
+              }
+    voltage:
+      name: "B3.电压"
+      id: id_sensor_voltage
+      filters:
+        - or:
+            - delta: 0.5
+            - heartbeat: 5min
+    current:
+      name: "B2.电流"
+      id: id_sensor_current
+      filters:
+        - or:
+            - delta: 0.02
+            - heartbeat: 60s
+      on_value:
+        then:
+          - script.execute: id_script_eval_rated_oc_op
+    power:
+      name: "B1.功率"
+      id: id_sensor_power
+      filters:
+        # 继电器逻辑关闭时滤除 <0.5W 的安规电容/吸收回路漏电噪声，保留 >=0.5W 触点粘连异常检测
+        - lambda: |-
+            return (!id(id_power_key_logic).state && x >= -0.5f && x < 0.5f) ? 0.0f : x;
+        - or:
+            - delta: 2.0
+            - heartbeat: 30s
+      on_value:
+        then:
+          - script.execute: id_script_eval_rated_oc_op
+          - lambda: |-
+              if (!id(id_power_key_logic).state || !id(id_switch_auto_off_enable).state) {
+                return;
+              }
+              if (x <= id(id_number_auto_off_threshold).state) {
+                if (!id(id_script_auto_off_timer).is_running()) {
+                  id(id_script_auto_off_timer).execute();
+                }
+              } else if (id(id_script_auto_off_timer).is_running()) {
+                id(id_script_auto_off_timer).stop();
+              }
+    energy:
+      name: "energy-Energy Counter Raw"
+      id: id_sensor_energy
+      internal: true
+      on_value:
+        then:
+          - lambda: |-
+              // SY7T609 EPPCNT 为 24-bit 无符号整数计数器（0..16,777,215 Wh）。
+              const uint32_t raw_wh = (std::isfinite(x) && x > 0.0f)
+                                          ? (static_cast<uint32_t>(std::llround(static_cast<double>(x))) & 0xFFFFFFu)
+                                          : 0u;
+              if (!id(id_have_baseline)) {
+                id(id_have_baseline) = true;
+                id(id_last_raw_wh_u32) = raw_wh;
+                if (static_cast<uint64_t>(raw_wh) > id(id_wh_acc)[8]) {
+                  id(id_wh_acc)[8] = static_cast<uint64_t>(raw_wh);
+                  id(id_kwh)[8] = static_cast<float>(static_cast<double>(raw_wh) / 1000.0);
+                  id(id_sensor_energy_total_accumulated).publish_state(id(id_kwh)[8]);
+                }
+                return;
+              }
+
+              const uint32_t prev_wh = id(id_last_raw_wh_u32);
+              uint32_t delta_wh = 0u;
+              if (raw_wh >= prev_wh) {
+                delta_wh = raw_wh - prev_wh;
+              } else if (prev_wh > 16000000u && raw_wh < 500000u) {
+                // 真实 24-bit 溢出回绕（0xFFFFFF -> 0），排除高值清零导致的 +1,277 kWh 伪跳变
+                delta_wh = (0x1000000u - prev_wh) + raw_wh;
+              } else {
+                // 芯片断电或计数器被手动清零：仅重取基线
+                delta_wh = 0u;
+              }
+              id(id_last_raw_wh_u32) = raw_wh;
+              if (delta_wh == 0u) return;
+
+              const auto add_wh = [&](int idx, sensor::Sensor *sens) {
+                id(id_wh_acc)[idx] += static_cast<uint64_t>(delta_wh);
+                id(id_kwh)[idx] = static_cast<float>(static_cast<double>(id(id_wh_acc)[idx]) / 1000.0);
+                sens->publish_state(id(id_kwh)[idx]);
+              };
+              if (id(id_power_key_logic).state) {
+                add_wh(0, id(id_sensor_energy_current_session));
+              }
+              add_wh(2, id(id_sensor_energy_today));
+              add_wh(4, id(id_sensor_energy_this_month));
+              add_wh(6, id(id_sensor_energy_this_year));
+              add_wh(8, id(id_sensor_energy_total_accumulated));
+    chip_temperature:
+      name: "M1.芯片温度"
+      id: id_sensor_chip_temperature
+      entity_category: diagnostic
+      filters:
+        - or:
+            - delta: 1.0
+            - heartbeat: 5min
+
+  - platform: template
+    name: "C1.本次用电量"
+    id: id_sensor_energy_current_session
+    unit_of_measurement: "kWh"
+    accuracy_decimals: 2
+    icon: "mdi:counter"
+    state_class: "total_increasing"
+    device_class: "energy"
+    update_interval: never
+    filters:
+      - delta: ${energy_report_step}
+
+  - platform: template
+    name: "C2.上次用电量"
+    id: id_sensor_energy_last_session
+    unit_of_measurement: "kWh"
+    accuracy_decimals: 2
+    icon: "mdi:counter"
+    device_class: "energy"
+    update_interval: never
+
+  - platform: template
+    name: "C3.今日用电量"
+    id: id_sensor_energy_today
+    unit_of_measurement: "kWh"
+    accuracy_decimals: 2
+    icon: "mdi:counter"
+    state_class: "total_increasing"
+    device_class: "energy"
+    update_interval: never
+    filters:
+      - delta: ${energy_report_step}
+
+  - platform: template
+    name: "C4.昨日用电量"
+    id: id_sensor_energy_yesterday
+    unit_of_measurement: "kWh"
+    accuracy_decimals: 2
+    icon: "mdi:counter"
+    device_class: "energy"
+    update_interval: never
+
+  - platform: template
+    name: "C5.本月用电量"
+    id: id_sensor_energy_this_month
+    unit_of_measurement: "kWh"
+    accuracy_decimals: 2
+    icon: "mdi:counter"
+    state_class: "total_increasing"
+    device_class: "energy"
+    update_interval: never
+    filters:
+      - delta: ${energy_report_step}
+
+  - platform: template
+    name: "C6.上月用电量"
+    id: id_sensor_energy_last_month
+    unit_of_measurement: "kWh"
+    accuracy_decimals: 2
+    icon: "mdi:counter"
+    device_class: "energy"
+    update_interval: never
+
+  - platform: template
+    name: "C7.今年用电量"
+    id: id_sensor_energy_this_year
+    unit_of_measurement: "kWh"
+    accuracy_decimals: 2
+    icon: "mdi:counter"
+    state_class: "total_increasing"
+    device_class: "energy"
+    update_interval: never
+    filters:
+      - delta: ${energy_report_step}
+
+  - platform: template
+    name: "C8.去年用电量"
+    id: id_sensor_energy_last_year
+    unit_of_measurement: "kWh"
+    accuracy_decimals: 2
+    icon: "mdi:counter"
+    device_class: "energy"
+    update_interval: never
+
+  - platform: template
+    name: "C9.累计总用电量"
+    id: id_sensor_energy_total_accumulated
+    unit_of_measurement: "kWh"
+    accuracy_decimals: 2
+    icon: "mdi:counter"
+    state_class: "total_increasing"
+    device_class: "energy"
+    update_interval: never
+    filters:
+      - delta: ${energy_report_step}
+
+  - platform: wifi_signal
+    name: "M4.信号强度"
+    id: id_sensor_wifisignal
+    entity_category: diagnostic
+    update_interval: 5min
+
+  - platform: debug
+    free:
+      name: "M20.可用内存"
+      id: id_sensor_free_heap
+      on_value:
+        then:
+          - if:
+              condition:
+                lambda: |-
+                  return x < ${heap_guard_min_free} ||
+                         (x < ${heap_guard_soft_free} &&
+                          id(id_sensor_heap_frag).state > ${heap_guard_max_frag});
+              then:
+                - script.execute: id_script_heap_guard
+              else:
+                - script.stop: id_script_heap_guard
+    fragmentation:
+      name: "M21.内存碎片率"
+      id: id_sensor_heap_frag
+
+###########################################################################################
+# 8. 文本传感器
+###########################################################################################
+text_sensor:
+  - platform: wifi_info
+    ip_address:
+      name: "M5.IP地址"
+      id: id_sensor_ip
+      entity_category: diagnostic
+    mac_address:
+      name: "M6.MAC地址"
+      id: id_sensor_mac
+      entity_category: diagnostic
+    ssid:
+      name: "M3.网络连接"
+      id: id_sensor_ssid
+      entity_category: diagnostic
+
+  - platform: template
+    name: "M8.系统时间"
+    id: id_sensor_system_time
+    entity_category: diagnostic
+    update_interval: never
+
+  - platform: uptime
+    name: "M9.运行时间"
+    id: id_sensor_uptime
+    entity_category: diagnostic
+    update_interval: 5min
+    format:
+      separator: " "
+      days: "d"
+      hours: "h"
+      minutes: "m"
+      seconds: "s"
+
+  - platform: template
+    name: "M16.保护状态"
+    id: id_sensor_protection_reason
+    entity_category: diagnostic
+    icon: "mdi:shield-alert-outline"
+    lambda: return {"正常"};
+    update_interval: never
+
+###########################################################################################
+# 9. 零磨损 RTC 内存镜像同步（纯 SRAM 0x60001200，绝不写 Flash）
+###########################################################################################
+interval:
+  - interval: 60s
+    then:
+      - lambda: |-
+          for (int i = 0; i < 9; i++) {
+            id(id_kwh_rtc)[i] = id(id_kwh)[i];
+          }
+
+###########################################################################################
+# 10. 全局变量（运行态电量与跨日标记全部迁入零磨损 RTC SRAM，Flash 仅保留按需关机快照）
+###########################################################################################
+globals:
+  # 精确 64-bit 整数 Wh 累加器（仅驻留 RAM，彻底消除 float32 累加精度损失）
+  - id: id_wh_acc
+    type: uint64_t[9]
+    restore_value: no
+
+  # 实时 kWh 浮点镜像（由 id_wh_acc / 1000.0 派生，仅驻留 RAM）
+  - id: id_kwh
+    type: float[9]
+    restore_value: no
+
+  # 零磨损 RTC SRAM 电量与跨期镜像（跨 OTA / P8 软重启 / 堆自愈 100% 保留电量，0 Flash 擦写）
+  - id: id_kwh_rtc
+    type: float[9]
+    restore_value: yes
+    storage: rtc
+    update_interval: 60s
+
+  - id: id_mark_rtc
+    type: int32_t[3]
+    restore_value: yes
+    storage: rtc
+    update_interval: 60s
+
+  # Flash 断电快照（严守 v6.6.0 Flash 词偏移 0..9 与 10..13 二进制兼容，update_interval: never 彻底关闭周期与跨天写盘）
+  - id: id_kwh_flash
+    type: float[9]
+    restore_value: yes
+    storage: flash
+    update_interval: never
+
+  - id: id_mark
+    type: int32_t[3]
+    restore_value: yes
+    storage: flash
+    update_interval: never
+
+  # 上一次读到的芯片 24-bit 电量计数器原始值（Wh）
+  - id: id_last_raw_wh_u32
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
+
+  # 是否已取得电量基线
+  - id: id_have_baseline
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+
+  # 继电器当前逻辑闭合态（用于区分真实 OFF->ON 切换与重复 ON 指令）
+  - id: id_relay_logical_on
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+
+  # M15 锁存故障拒合闸乐观回弹标记（避免已处于逻辑分闸时重复施加 70ms 复位线圈脉冲）
+  - id: id_rejecting_turn_on
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+
+  - id: id_should_drive_off
+    type: bool
+    restore_value: no
+    initial_value: 'true'
